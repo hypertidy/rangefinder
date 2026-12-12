@@ -72,6 +72,10 @@
   #days { position: relative; margin-top: 8px; max-height: 300px; overflow-y: auto; border: 1px solid var(--edge);
           border-radius: 6px; }
   #days:empty { display: none; }
+  #nextBox { margin-top: 8px; font-size: 13px; }
+  #nextBox summary { cursor: pointer; }
+  #nextList { margin-top: 4px; max-height: 220px; overflow-y: auto; border: 1px solid var(--edge); border-radius: 6px; }
+  #nextList .day { cursor: default; }
   .day { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 4px 9px;
          font-size: 13px; cursor: pointer; border-bottom: 1px solid var(--edge); }
   .day .glyph { flex: 0 0 auto; width: 40px; height: 40px; }
@@ -299,6 +303,11 @@
         <div><label for="minScenes">min scenes</label><input id="minScenes" type="number" value="1" min="1"></div>
         <div><label for="minExtent">min cover %</label><input id="minExtent" type="number" value="0" min="0" max="100"></div>
       </div>
+      <details id="nextBox" class="hide">
+        <summary id="nextSum">next cover</summary>
+        <div id="nextList"></div>
+        <div class="note" id="nextNote"></div>
+      </details>
       <button id="scoreHaze" class="minor" style="margin-top:6px" title="fetch each listed day's scene thumbnails and score their sharpness (a haze and smoke proxy), then sort by it">score sharpness from thumbnails</button>
     </div>
     <div id="days"></div>
@@ -566,6 +575,7 @@ __export(explorer_exports, {
   markRepeats: () => markRepeats,
   mgrsExtent: () => mgrsExtent,
   mosaic: () => mosaic,
+  nextPasses: () => nextPasses,
   openCog: () => openCog,
   pamXml: () => pamXml,
   parentDiff: () => parentDiff,
@@ -3403,6 +3413,140 @@ function sharpness(rgba, w, h) {
   if (n < 100) return null;
   var m = s / n;
   return s2 / n - m * m;
+}
+var DAY_MS = 864e5;
+function dayNum(day) {
+  return Math.round(Date.parse(day + "T00:00:00Z") / DAY_MS);
+}
+function dayStr(n) {
+  return new Date(n * DAY_MS).toISOString().slice(0, 10);
+}
+function gcd(a, b) {
+  while (b) {
+    var t = a % b;
+    a = b;
+    b = t;
+  }
+  return a;
+}
+function pointIn(geometry, lon, lat) {
+  var inside = false;
+  rings(geometry).forEach(function(r) {
+    for (var i = 0, m = r.length - 1; i < r.length; m = i++) {
+      var a = r[m], b = r[i];
+      if (a[1] > lat !== b[1] > lat && lon < a[0] + (lat - a[1]) / (b[1] - a[1]) * (b[0] - a[0])) inside = !inside;
+    }
+  });
+  return inside;
+}
+function nextPasses(scenes, bbox, opts) {
+  opts = opts || {};
+  var frame = bbox ? scanFrame(bbox, opts.cells || 100) : null;
+  var inside = null, nInside = frame ? frame.nx * frame.ny : 0;
+  if (frame && opts.region) {
+    inside = new Uint8Array(frame.nx * frame.ny);
+    nInside = rasterize(opts.region, frame, inside) || 1;
+  }
+  function coverOf(geoms) {
+    if (!frame) return null;
+    var mask = new Uint8Array(frame.nx * frame.ny), n = 0;
+    geoms.forEach(function(g) {
+      n += rasterize(g, frame, mask);
+    });
+    if (inside) {
+      n = 0;
+      for (var c = 0; c < mask.length; c++) if (mask[c] && inside[c]) n++;
+    }
+    return n / nInside;
+  }
+  var byKey = /* @__PURE__ */ new Map(), skipped = 0, latest = null;
+  scenes.forEach(function(s) {
+    if (!/^\d{4}-\d\d-\d\d$/.test(s.day || "")) return;
+    if (latest === null || s.day > latest) latest = s.day;
+    var o = s.meta && s.meta.relOrbit;
+    if (o === null || o === void 0 || o === "") {
+      skipped++;
+      return;
+    }
+    var p = (s.meta.platform || "?").toLowerCase();
+    var key = p + " R" + o;
+    if (!byKey.has(key)) byKey.set(key, { key, platform: p, orbit: o, days: /* @__PURE__ */ new Map() });
+    var t = byKey.get(key);
+    if (!t.days.has(s.day)) t.days.set(s.day, []);
+    t.days.get(s.day).push(s.geometry || bboxPolygon(s.bbox));
+  });
+  var tracks = [];
+  var latestN = latest === null ? null : dayNum(latest);
+  byKey.forEach(function(t) {
+    var ds = Array.from(t.days.keys()).sort(), ns = ds.map(dayNum);
+    var gaps = [];
+    for (var i = 1; i < ns.length; i++) gaps.push(ns[i] - ns[i - 1]);
+    var period = gaps.length ? gaps.reduce(gcd) : null;
+    if (period !== null && period < 3) period = null;
+    var best = { cover: -1, day: null };
+    ds.forEach(function(d) {
+      var c = coverOf(t.days.get(d));
+      if (c > best.cover) best = { cover: c, day: d };
+    });
+    var minGap = gaps.length ? Math.min.apply(null, gaps) : null;
+    tracks.push({
+      key: t.key,
+      platform: t.platform,
+      orbit: t.orbit,
+      period,
+      passes: ds.length,
+      first: ds[0],
+      last: ds[ds.length - 1],
+      cover: best.cover < 0 ? null : best.cover,
+      // every gap one period: no missed passes in the result
+      regular: period !== null && minGap === period && gaps.every(function(g) {
+        return g === period;
+      }),
+      stale: period !== null && latestN - ns[ns.length - 1] > 2 * period,
+      geometries: t.days.get(best.day || ds[ds.length - 1])
+    });
+  });
+  tracks.sort(function(a, b) {
+    return a.platform < b.platform ? -1 : a.platform > b.platform ? 1 : String(a.orbit) < String(b.orbit) ? -1 : 1;
+  });
+  var out = { tracks, passes: [], skipped, latest };
+  if (latest === null) return out;
+  var from = opts.from ? dayNum(opts.from) : latestN + 1;
+  if (opts.today && dayNum(opts.today) > from) from = dayNum(opts.today);
+  var to = from + (opts.days || 30);
+  var byDay = /* @__PURE__ */ new Map();
+  tracks.forEach(function(t) {
+    if (!t.period || t.stale) return;
+    var n0 = dayNum(t.last);
+    var k = Math.max(1, Math.ceil((from - n0) / t.period));
+    for (var n = n0 + k * t.period; n < to; n += t.period, k++) {
+      if (!byDay.has(n)) byDay.set(n, []);
+      byDay.get(n).push({ track: t, cycles: k });
+    }
+  });
+  Array.from(byDay.keys()).sort(function(a, b) {
+    return a - b;
+  }).forEach(function(n) {
+    var ts = byDay.get(n), geoms = [].concat.apply([], ts.map(function(x) {
+      return x.track.geometries;
+    }));
+    var cover = coverOf(geoms);
+    if (cover === 0) return;
+    out.passes.push({
+      day: dayStr(n),
+      tracks: ts.map(function(x) {
+        return x.track;
+      }),
+      cycles: Math.max.apply(null, ts.map(function(x) {
+        return x.cycles;
+      })),
+      cover,
+      coversPoint: opts.point ? geoms.some(function(g) {
+        return pointIn(g, opts.point[0], opts.point[1]);
+      }) : null
+    });
+  });
+  return out;
 }
 
 // lib/export.js
@@ -6675,6 +6819,13 @@ function rasterDnOffset(item) {
   var o = rb.offset / rb.scale;
   return Math.abs(o + 1e3) < 1e-6 ? -1e3 : null;
 }
+function relativeOrbit(p) {
+  if (p["sat:relative_orbit"] !== void 0 && p["sat:relative_orbit"] !== null) return +p["sat:relative_orbit"];
+  var m = /_R(\d{3})_/.exec(p["s2:product_uri"] || p["s2:product_id"] || "");
+  if (m) return +m[1];
+  if (p["landsat:wrs_path"] !== void 0) return +p["landsat:wrs_path"];
+  return null;
+}
 function itemToScene(item) {
   var p = item.properties || {};
   var bbox = item.bbox || (item.geometry ? geometryBbox(item.geometry) : null);
@@ -6706,6 +6857,7 @@ function itemToScene(item) {
       nodataPct: p["s2:nodata_pixel_percentage"],
       dnOffset: rasterDnOffset(item),
       orbit: p["sat:orbit_state"] || null,
+      relOrbit: relativeOrbit(p),
       polarizations: p["sar:polarizations"] || null
     }
   };
@@ -9093,6 +9245,85 @@ function renderDays() {
     box.innerHTML = "<div class='day'><span class='n'>no day passes the filters (" + state.days.length + " days hidden)</span></div>";
   }
   renderScrub();
+  renderNext();
+}
+var nextCache = { scenes: null, sig: "", res: null };
+function renderNext() {
+  var box = $("nextBox");
+  var dated = !!state.roi && state.scenes.length > 1 && state.scenes.every(function(sc) {
+    return /^\d{4}-\d\d-\d\d$/.test(sc.day);
+  });
+  box.classList.toggle("hide", !dated);
+  if (!dated) return;
+  var c = [(state.roi[0] + state.roi[2]) / 2, (state.roi[1] + state.roi[3]) / 2];
+  var today2 = solarDay((/* @__PURE__ */ new Date()).toISOString(), c[0]);
+  var point = pin.ll ? [pin.ll.lng, pin.ll.lat] : null;
+  var sig = today2 + "|" + JSON.stringify(state.roi) + "|" + JSON.stringify(state.roiPoly || null) + "|" + point;
+  if (nextCache.scenes !== state.scenes || nextCache.sig !== sig) {
+    nextCache = {
+      scenes: state.scenes,
+      sig,
+      res: nextPasses(state.scenes, state.roi, {
+        region: state.roiPoly,
+        today: today2,
+        days: 30,
+        point
+      })
+    };
+  }
+  var r = nextCache.res, list = $("nextList");
+  list.innerHTML = "";
+  var tn = Date.parse(today2 + "T00:00:00Z");
+  function inDays(day) {
+    return Math.round((Date.parse(day + "T00:00:00Z") - tn) / 864e5);
+  }
+  function short(p) {
+    return p.replace(/^sentinel-/i, "S").replace(/^landsat-/i, "L").toUpperCase();
+  }
+  r.passes.forEach(function(p) {
+    var row = document.createElement("div");
+    row.className = "day";
+    row.innerHTML = "<div class='dt'><div></div><div class='n'></div></div><div class='n r'><div></div><div></div></div>";
+    var dt = row.children[0], rr = row.children[1], n = inDays(p.day);
+    var wd = (/* @__PURE__ */ new Date(p.day + "T00:00:00Z")).toUTCString().slice(0, 3);
+    dt.firstChild.textContent = p.day + " " + wd;
+    dt.lastChild.textContent = p.tracks.map(function(t) {
+      return short(t.platform) + " R" + t.orbit;
+    }).join(", ");
+    rr.firstChild.textContent = (p.cover === null ? "" : "cover " + pct(p.cover)) + (p.coversPoint === null ? "" : p.coversPoint ? ", pin in" : ", pin out");
+    rr.lastChild.textContent = n === 0 ? "today" : n === 1 ? "tomorrow" : "in " + n + " days";
+    row.title = p.tracks.map(function(t) {
+      return t.platform + " relative orbit " + t.orbit + ": every " + t.period + " days, seen " + t.passes + " times " + t.first + " to " + t.last + (t.regular ? "" : " (some passes missing from the result)");
+    }).join("\n") + (p.cycles > 3 ? "\nprojected " + p.cycles + " repeats past the last pass seen" : "");
+    list.appendChild(row);
+  });
+  var first = r.passes[0];
+  $("nextSum").textContent = first ? "next cover: " + first.day + (first.cover === null ? "" : ", " + pct(first.cover)) + " (" + (inDays(first.day) <= 0 ? "today" : "in " + inDays(first.day) + " d") + ")" : "next cover: none predicted";
+  if (!r.passes.length) list.innerHTML = "<div class='day'><span class='n'>no repeating track over the region in this result</span></div>";
+  var plats = {};
+  r.tracks.forEach(function(t) {
+    if (!t.stale && t.period) (plats[t.platform] = plats[t.platform] || {})[t.period] = 1;
+  });
+  var notes = [];
+  var pl = Object.keys(plats).map(function(k) {
+    return short(k) + " every " + Object.keys(plats[k]).join("/") + " d";
+  });
+  if (pl.length) notes.push("Projected from the tracks in this search: " + pl.join(", ") + " (each track's repeat measured from its passes, not assumed).");
+  notes.push("Assumes the satellites keep imaging the tracks seen here; manoeuvres, outages and campaign changes are not known to it. Cover is where the swath falls, not what is clear.");
+  var lag = r.latest ? inDays(r.latest) : 0;
+  if (lag < -20) notes.push("The search ends " + r.latest + ", " + -lag + " days ago: search up to today for a firmer forecast.");
+  var stale = r.tracks.filter(function(t) {
+    return t.stale;
+  });
+  if (stale.length) notes.push("Not projected (no pass in the last two repeats of the result): " + stale.map(function(t) {
+    return short(t.platform) + " R" + t.orbit;
+  }).join(", ") + ".");
+  var once = r.tracks.filter(function(t) {
+    return !t.period;
+  });
+  if (once.length) notes.push(once.length + " track" + (once.length > 1 ? "s" : "") + " seen only once (repeat unknown): widen the dates.");
+  if (r.skipped) notes.push(r.skipped + " scenes have no relative orbit and were left out.");
+  $("nextNote").textContent = notes.join(" ");
 }
 function cloudColour(c) {
   if (c === null || c === void 0) return "#ffd54f";
@@ -10314,6 +10545,7 @@ function setPin(latlng, comp, r) {
     interactive: false
   }).addTo(map);
   pinCell(latlng);
+  renderNext();
   $("pointBox").classList.remove("hide");
   showProfileButton();
   runPoint();
@@ -10337,6 +10569,7 @@ function clearPin() {
   prof.on = false;
   prof.res = null;
   $("profileBox").classList.add("hide");
+  renderNext();
 }
 function pointAfterLoad() {
   if (!pin.ll || !state.comp) return;

@@ -206,3 +206,31 @@ Australia measure 12 to 16 deg. The search uses the parallelogram's bounds;
 region cover in the day list is measured inside the parallelogram, and the
 glyphs and thumbnail preview outline it. The composite is still read on the
 bounding box. Permalink: `swath=1` with `roi` as the drawn box.
+
+## Next cover
+
+Consecutive days' swaths are not neighbours: each satellite steps across
+the region over its repeat cycle, so a place can sit in a gap between the
+passes of two adjacent days. "next cover" (under the day filters) lists the
+passes predicted over the region for the next 30 days, from the search
+result itself (`nextPasses` in lib/scan.js):
+
+- Scenes are grouped into tracks by platform and relative orbit
+  (`sat:relative_orbit`, else the `_R###_` in `s2:product_uri`, else a
+  Landsat `landsat:wrs_path`; `meta.relOrbit` in the scene). Scenes without
+  one are counted and left out.
+- Each track's repeat is the greatest common divisor of the gaps between its
+  passes, so nothing about the constellation is assumed. Over Bass Strait in
+  Oct to Dec 2026 that gives S2B and S2C every 10 days and S2A every 20: on
+  its extension campaign (prolonged to the end of 2026) S2A images each of
+  its tracks on alternate cycles only. A track seen once has no repeat and
+  is not projected; a track not seen within two of its repeats before the
+  end of the result is reported as stale and not projected.
+- Predicted dates are the track's last pass plus whole repeats, from today
+  (or the day after the last scene, if later). Cover is the share of the
+  region under the track's footprints on the pass where it covered most;
+  tracks falling on the same day are unioned. It is geometry only: cloud is
+  not forecast. With a pinned point each pass says whether it covers the pin.
+- The note under the list names the platforms and repeats it used, and
+  warns when the search ended more than 20 days ago. Manoeuvres, outages and
+  campaign changes are not known to it.

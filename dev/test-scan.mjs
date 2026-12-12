@@ -5,7 +5,7 @@
 // the top days and checks the design's validation case, 2026-06-22.
 import fs from "node:fs";
 import assert from "node:assert";
-import { scanDays, viewDays, scanFrame, rasterize, sharpness, swathTilt, swathPolygon,
+import { nextPasses, scanDays, viewDays, scanFrame, rasterize, sharpness, swathTilt, swathPolygon,
          polygonBbox } from "../lib/scan.js";
 import { stacCatalog } from "../lib/sources/stac.js";
 
@@ -41,6 +41,29 @@ assert(Math.abs((sp[24][0] - sp[25][0]) - 2) < 1e-9 && sp[24][0] > sp[0][0] + 2.
 var reg = swathPolygon([150, -40, 152, -30]);
 var one = scanDays([{ id: "a", day: "2026-01-01", cloud: 0, geometry: reg }], pb, { region: reg });
 assert(one[0].extent > 0.97, "cover inside region " + one[0].extent);
+
+// next cover: two platforms on one track, 10- and 20-day repeats, a
+// stale track and one seen once; geometry decides cover and the pin
+var east = { type: "Polygon", coordinates: [[[145, -40], [150, -40], [150, -30], [145, -30], [145, -40]]] };
+var west = { type: "Polygon", coordinates: [[[140, -40], [145, -40], [145, -30], [140, -30], [140, -40]]] };
+function sc(day, platform, orbit, g) { return { day: day, cloud: 0, geometry: g, meta: { platform: platform, relOrbit: orbit } }; }
+var np = nextPasses([
+  sc("2026-11-01", "sentinel-2b", 30, east), sc("2026-11-11", "sentinel-2b", 30, east),
+  sc("2026-11-21", "sentinel-2b", 30, east), sc("2026-12-01", "sentinel-2b", 30, east),
+  sc("2026-11-06", "sentinel-2a", 30, east), sc("2026-11-26", "sentinel-2a", 30, east),
+  sc("2026-10-24", "sentinel-2c", 73, west), sc("2026-11-03", "sentinel-2c", 73, west),   // stale by 12-01
+  sc("2026-11-20", "sentinel-2c", 116, west),                                            // once
+  { day: "2026-11-20", cloud: 0, geometry: west, meta: { platform: "x" } }               // no orbit
+], [140, -40, 150, -30], { today: "2026-12-02", days: 30, point: [147, -35] });
+var tr = {}; np.tracks.forEach(function (t) { tr[t.key] = t; });
+assert.equal(tr["sentinel-2b R30"].period, 10); assert(tr["sentinel-2b R30"].regular);
+assert.equal(tr["sentinel-2a R30"].period, 20);
+assert(tr["sentinel-2c R73"].stale); assert.equal(tr["sentinel-2c R116"].period, null);
+assert.equal(np.skipped, 1);
+assert.deepEqual(np.passes.map(function (p) { return p.day; }),
+  ["2026-12-11", "2026-12-16", "2026-12-21", "2026-12-31"]);
+assert(np.passes.every(function (p) { return Math.abs(p.cover - 0.5) < 0.03 && p.coversPoint; }));
+assert.equal(np.passes[1].tracks[0].platform, "sentinel-2a");
 
 var file = process.argv[2] || new URL("./fixtures/items.json", import.meta.url).pathname;
 var raw = JSON.parse(fs.readFileSync(file));
